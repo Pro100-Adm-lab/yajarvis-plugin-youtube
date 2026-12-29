@@ -863,6 +863,7 @@ dependencies = [
  "jarvis-home-common",
  "jarvis-plugin-sdk",
  "jarvis-youtube",
+ "libc",
  "log",
  "serde",
  "serde_json",

@@ -66,6 +66,7 @@ impl Plugin {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     init_logger();
+    install_sigsys_handler();
     let plugin = Arc::new(OnceCell::<Plugin>::new());
     let endpoint = Peer::open(
         tokio::io::stdin(),
@@ -111,4 +112,114 @@ impl log::Log for StderrLogger {
 fn init_logger() {
     static LOGGER: StderrLogger = StderrLogger;
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
+}
+
+// --- SIGSYS-обработка ----------------------------------------------------------
+// Зиготный seccomp-фильтр Android 9 трэпит pidfd_open (syscall 434) через
+// SECCOMP_RET_TRAP: tokio Pidfd::open не получает ENOSYS и роняет процесс.
+// Обработчик подменяет возврат pidfd_open на -ENOSYS (как если бы syscall'а не
+// было) и дампит прочие трэпнутые syscall'ы перед _exit(159). Async-signal-safe:
+// только libc::write в fd 2 и стековые буферы, без аллокаций и локов.
+
+fn write_fd2(s: &[u8]) {
+    unsafe {
+        libc::write(2, s.as_ptr() as *const libc::c_void, s.len());
+    }
+}
+
+fn write_u64_fd2(mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    if n == 0 {
+        write_fd2(b"0");
+        return;
+    }
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    write_fd2(&buf[pos..]);
+}
+
+fn write_i64_fd2(n: i64) {
+    if n < 0 {
+        write_fd2(b"-");
+        write_u64_fd2(n.unsigned_abs());
+    } else {
+        write_u64_fd2(n as u64);
+    }
+}
+
+fn hex_dump_fd2(ptr: *const u8, len: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 520];
+    let mut pos = 0;
+    for i in 0..len {
+        let b = unsafe { *ptr.add(i) };
+        buf[pos] = HEX[(b >> 4) as usize];
+        buf[pos + 1] = HEX[(b & 0xf) as usize];
+        pos += 2;
+    }
+    buf[pos] = b'\n';
+    write_fd2(&buf[..pos + 1]);
+}
+
+extern "C" fn sigsys_handler(_signum: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    // aarch64 siginfo: si_code @ offset 8 (i32); _sigsys._addr @ 16; _sigsys._syscall @ 24 (i32).
+    let si_syscall: libc::c_long = if info.is_null() {
+        -1
+    } else {
+        unsafe { *((info as *const u8).add(24) as *const libc::c_int) as libc::c_long }
+    };
+
+    // pidfd_open (434): фальшивый возврат -ENOSYS + сдвиг pc за `svc`.
+    // musl __syscall_ret превратит -ENOSYS в -1/errno=ENOSYS, tokio выставит
+    // NO_PIDFD_SUPPORT и build_child уйдёт на SignalReaper (signalfd работает).
+    //
+    // Layout musl aarch64 ucontext_t: uc_mcontext @176 (после uc_flags/uc_link/
+    // uc_stack/uc_sigmask + padding под 16-выравнивание); внутри mcontext_t
+    // regs[0] (x0) @8 => ctx+184 (подтверждено дампом), pc @264 => ctx+440.
+    if si_syscall == 434 && ctx as usize >= 0x1000 {
+        let ctx_bytes = ctx as *mut u8;
+        unsafe {
+            *(ctx_bytes.add(184) as *mut libc::c_ulong) = (libc::ENOSYS as libc::c_ulong).wrapping_neg(); // x0 = -ENOSYS
+            // Сдвиг pc за `svc`, только если pc на нём (ядро обычно уже сдвинуло).
+            let pc = ctx_bytes.add(440) as *mut libc::c_ulong;
+            let pc_val = *pc;
+            if pc_val > 0x1000 && (pc_val as *const u32).read_unaligned() == 0xD400_0001 {
+                *pc = pc_val.wrapping_add(4);
+            }
+        }
+        return;
+    }
+
+    // Прочие трэпнутые syscall'ы: дамп и выход (старое поведение).
+    write_fd2(b"DIAG-SIGSYS\n");
+    if !info.is_null() {
+        let info_bytes = info as *const u8;
+        hex_dump_fd2(info_bytes, 48);
+        let si_code = unsafe { *(info_bytes.add(8) as *const libc::c_int) };
+        write_fd2(b"  si_code=");
+        write_i64_fd2(si_code as i64);
+        write_fd2(b" si_syscall=");
+        write_i64_fd2(si_syscall as i64);
+        write_fd2(b"\n");
+    }
+    if ctx as usize >= 0x1000 {
+        write_fd2(b"DIAG-SIGSYS ctx (ucontext/pt_regs):\n");
+        hex_dump_fd2(ctx as *const u8, 256);
+    }
+    unsafe { libc::_exit(159) };
+}
+
+fn install_sigsys_handler() {
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = sigsys_handler as *const () as libc::sighandler_t;
+        act.sa_flags = libc::SA_SIGINFO;
+        if libc::sigaction(libc::SIGSYS, &act, std::ptr::null_mut()) == 0 {
+            write_fd2(b"DIAG: sigsys handler installed\n");
+        }
+    }
 }
