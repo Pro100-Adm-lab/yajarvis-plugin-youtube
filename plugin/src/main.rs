@@ -66,6 +66,9 @@ impl Plugin {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     init_logger();
+    // Обходной путь aarch64+musl+seccomp (pidfd_open -> SIGSYS); см. раздел
+    // «SIGSYS-обработка» ниже. На других архитектурах handler не ставится.
+    #[cfg(target_arch = "aarch64")]
     install_sigsys_handler();
     let plugin = Arc::new(OnceCell::<Plugin>::new());
     let endpoint = Peer::open(
@@ -120,13 +123,21 @@ fn init_logger() {
 // Обработчик подменяет возврат pidfd_open на -ENOSYS (как если бы syscall'а не
 // было) и дампит прочие трэпнутые syscall'ы перед _exit(159). Async-signal-safe:
 // только libc::write в fd 2 и стековые буферы, без аллокаций и локов.
+//
+// Ограничение переносимости: offsets siginfo_t/ucontext_t (si_syscall @24,
+// x0 @184, pc @440) и проверка инструкции `svc` (0xD4000001) валидны только
+// для aarch64/musl. Плагин собирается только под arm64, поэтому весь обходной
+// путь за cfg(target_arch = "aarch64") — на других архитектурах SIGSYS-обработки
+// нет (default-поведение ядра).
 
+#[cfg(target_arch = "aarch64")]
 fn write_fd2(s: &[u8]) {
     unsafe {
         libc::write(2, s.as_ptr() as *const libc::c_void, s.len());
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn write_u64_fd2(mut n: u64) {
     let mut buf = [0u8; 20];
     let mut pos = buf.len();
@@ -142,6 +153,7 @@ fn write_u64_fd2(mut n: u64) {
     write_fd2(&buf[pos..]);
 }
 
+#[cfg(target_arch = "aarch64")]
 fn write_i64_fd2(n: i64) {
     if n < 0 {
         write_fd2(b"-");
@@ -151,6 +163,7 @@ fn write_i64_fd2(n: i64) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn hex_dump_fd2(ptr: *const u8, len: usize) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 520];
@@ -165,6 +178,7 @@ fn hex_dump_fd2(ptr: *const u8, len: usize) {
     write_fd2(&buf[..pos + 1]);
 }
 
+#[cfg(target_arch = "aarch64")]
 extern "C" fn sigsys_handler(_signum: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     // aarch64 siginfo: si_code @ offset 8 (i32); _sigsys._addr @ 16; _sigsys._syscall @ 24 (i32).
     let si_syscall: libc::c_long = if info.is_null() {
@@ -213,6 +227,7 @@ extern "C" fn sigsys_handler(_signum: libc::c_int, info: *mut libc::siginfo_t, c
     unsafe { libc::_exit(159) };
 }
 
+#[cfg(target_arch = "aarch64")]
 fn install_sigsys_handler() {
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
